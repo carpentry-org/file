@@ -71,6 +71,38 @@ say—`ByteReader.read-at-most` returns however many bytes were there.
 You can also ask about the modes of the file, using the functions `readable?`,
 `writable?`, or `binary-mode?`.
 
+### Directories
+
+`Dir.create-all` creates a directory and every parent that is missing. If the
+directory is there already, that is fine.
+
+```clojure
+(match (Dir.create-all "notes/2026")
+  (Result.Success _) (IO.println "ready")
+  (Result.Error e) (IO.println &e))
+```
+
+`Dir.create` creates just the one directory, `Dir.remove` removes an empty one,
+and `Dir.exists?` checks for one. To go through what is in a directory, use
+`File.contents` or `File.walk`.
+
+### Replacing a file
+
+Opening a file with `"w"` empties it, so if the new content can’t be written, on
+a full disk for example, the old content is lost too. `File.replace` keeps the old
+file until the new content is on the disk:
+
+```clojure
+(match (File.replace "notes/2026/today.txt" "buy milk")
+  (Result.Success _) (IO.println "saved")
+  (Result.Error e) (IO.println &e))
+```
+
+The new file has the permissions of the old one, but belongs to the current user.
+
+`File.temp` creates a file with a name that isn’t taken yet, and `File.rename`
+renames a file or a directory.
+
 And that’s about it!
 
 <hr/>
