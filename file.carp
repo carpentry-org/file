@@ -2,11 +2,66 @@
 (load "src/reader.carp")
 (load "src/writer.carp")
 
+(doc Dir "creates and removes directories. To see what is in one, use
+[`File.contents`](File.html#contents) or [`File.walk`](File.html#walk).")
 (defmodule Dir
+  (hidden open)
   (register open (Fn [(Ptr CChar)] (Ptr DIR)) "opendir")
+  (hidden close)
   (register close (Fn [(Ptr DIR)] ()) "closedir")
+  (hidden read)
   (register read (Fn [(Ptr DIR)] (Ptr DirEntry)) "readdir")
-  (register d-name (Fn [(Ptr DirEntry)] (Ptr CChar)) "Dir_d_name"))
+  (hidden d-name)
+  (register d-name (Fn [(Ptr DirEntry)] (Ptr CChar)) "Dir_d_name")
+
+  (private mkdir)
+  (hidden mkdir)
+  (register mkdir (Fn [(Ptr CChar) Int] Int) "mkdir")
+  (private rmdir)
+  (hidden rmdir)
+  (register rmdir (Fn [(Ptr CChar)] Int) "rmdir")
+  (private follow-stat)
+  (hidden follow-stat)
+  (register follow-stat (Fn [(Ref String)] Int) "File_follow_stat")
+  (private is-dir)
+  (hidden is-dir)
+  (register is-dir (Fn [Int] Bool) "S_ISDIR")
+
+  (doc exists? "checks whether `path` is a directory, or a link to one.")
+  (defn exists? [path] (is-dir (follow-stat path)))
+
+  (defn- result [status path what]
+    (if (= status 0)
+      (Result.Success ())
+      (Result.Error
+        (fmt
+          "The directory “%s” could not be %s: %s"
+          path
+          what
+          &(System.error-text)))))
+
+  (doc create "creates the directory `path`.
+
+Returns an error if it exists already or if its parent doesn’t. See
+[`create-all`](#create-all) for a version that doesn’t mind either.")
+  (defn create [path] (result (mkdir (cstr path) 0x1FF) path "created"))
+
+  (doc create-all
+    "creates the directory `path` and every parent that is missing.
+
+A directory that exists already is fine, so this can be called at every start of
+a program.")
+  (defn create-all [path]
+    (let-do [parent (Pattern.substitute #"/+[^/]+/*$" path "" 1)
+             res (if (or (= &parent "") (= &parent path))
+               (Result.Success ())
+               (create-all &parent))]
+      (when (Result.success? &res) (set! res (create path)))
+      ; it may have been there already, or another process was faster
+      (if (exists? path) (Result.Success ()) res)))
+
+  (doc remove "removes the directory `path`, which has to be empty.")
+  (defn remove [path] (result (rmdir (cstr path)) path "removed")))
 
 (deftype File [name String
                mode String
@@ -88,7 +143,40 @@ When a short read is expected rather than a failure—reading a file in chunks,
 say—`ByteReader.read-at-most` returns however many bytes were there.
 
 You can also ask about the modes of the file, using the functions `readable?`,
-`writable?`, or `binary-mode?`.")
+`writable?`, or `binary-mode?`.
+
+### Directories
+
+`Dir.create-all` creates a directory and every parent that is missing. If the
+directory is there already, that is fine.
+
+```
+(match (Dir.create-all \"notes/2026\")
+  (Result.Success _) (IO.println \"ready\")
+  (Result.Error e) (IO.println &e))
+```
+
+`Dir.create` creates just the one directory, `Dir.remove` removes an empty one,
+and `Dir.exists?` checks for one. To go through what is in a directory, use
+`File.contents` or `File.walk`.
+
+### Replacing a file
+
+Opening a file with `\"w\"` empties it, so if the new content can’t be written, on
+a full disk for example, the old content is lost too. `File.replace` keeps the old
+file until the new content is on the disk:
+
+```
+(match (File.replace \"notes/2026/today.txt\" \"buy milk\")
+  (Result.Success _) (IO.println \"saved\")
+  (Result.Error e) (IO.println &e))
+```
+
+The new file has the permissions of the old one and, if you may set it, its group,
+but belongs to the current user.
+
+`File.temp` creates a file with a name that isn’t taken yet, and `File.rename`
+renames a file or a directory.")
 
 (defmodule File
   (private stat)
@@ -97,6 +185,9 @@ You can also ask about the modes of the file, using the functions `readable?`,
   (private follow-stat)
   (hidden follow-stat)
   (register follow-stat (Fn [(Ref String)] Int) "File_follow_stat")
+  (private follow-group)
+  (hidden follow-group)
+  (register follow-group (Fn [(Ref String)] Int) "File_follow_group")
 
   (private dir-dev)
   (hidden dir-dev)
@@ -412,7 +503,161 @@ terminals return an error rather than their contents.")
             (read f len))))))
 
   (doc rewind "rewinds a file.")
-  (defn rewind [f] (IO.Raw.rewind @(file f))))
+  (defn rewind [f] (IO.Raw.rewind @(file f)))
+
+  (private rename-)
+  (hidden rename-)
+  (register rename- (Fn [(Ptr CChar) (Ptr CChar)] Int) "rename")
+  (doc rename "gives the file or directory `from` the name `to`.
+
+A file that is called `to` already is replaced in one step: other programs see
+either the old or the new one. Both names have to be on the same file system.")
+  (defn rename [from to]
+    (if (= 0 (rename- (cstr from) (cstr to)))
+      (Result.Success ())
+      (Result.Error
+        (fmt
+          "“%s” could not be renamed to “%s”: %s"
+          from
+          to
+          &(System.error-text)))))
+
+  (private mkstemp)
+  (hidden mkstemp)
+  (register mkstemp (Fn [(Ptr CChar)] Int) "mkstemp")
+  (private fdopen)
+  (hidden fdopen)
+  (register fdopen (Fn [Int (Ptr CChar)] (Ptr FILE)) "fdopen")
+  (doc temp
+    "creates a new file whose name starts with `prefix`, and opens it for
+reading and writing.
+
+Only the current user can read it. Its [`name`](#name) tells where it is, and it
+stays there until it is removed.")
+  (defn temp [prefix]
+    (let [path (String.append prefix "XXXXXX")
+          fd (mkstemp (cstr &path))
+          f (if (= fd -1) NULL (fdopen fd (cstr "w+")))]
+      (if (null? f)
+        (let-do [res (Result.Error
+                   (fmt
+                     "The temporary file “%sXXXXXX” could not be created: %s"
+                     prefix
+                     &(System.error-text)))]
+          (when-do (/= fd -1)
+            (IO.Raw.unlink! &path)
+            (ignore (IO.Raw.close-fd fd)))
+          res)
+        (Result.Success (init path @"w+" f)))))
+
+  (private realpath)
+  (hidden realpath)
+  (register realpath (Fn [(Ptr CChar) (Ptr CChar)] (Ptr CChar)) "realpath")
+  (private path-max)
+  (hidden path-max)
+  (register path-max Int "PATH_MAX")
+  (private is-regular)
+  (hidden is-regular)
+  (register is-regular (Fn [Int] Bool) "S_ISREG")
+  (private access)
+  (hidden access)
+  (register access (Fn [(Ptr CChar) Int] Int) "access")
+  (private w-ok)
+  (hidden w-ok)
+  (register w-ok Int "W_OK")
+  (private umask)
+  (hidden umask)
+  (register umask (Fn [Int] Int) "umask")
+  (private fchmod)
+  (hidden fchmod)
+  (register fchmod (Fn [Int Int] Int) "fchmod")
+  (private fchown)
+  (hidden fchown)
+  (register fchown (Fn [Int Int Int] Int) "fchown")
+  (private fsync)
+  (hidden fsync)
+  (register fsync (Fn [Int] Int) "fsync")
+
+  ; the permissions that `fopen` gives a new file
+  (defn- new-mode []
+    (let-do [mask (umask 0)]
+      (ignore (umask mask))
+      (bit-and 0x1B6 (bit-not mask))))
+
+  ; gives the file to `group` and returns `mode`. If that isn’t allowed, the file’s
+  ; own group gets no more than everybody has
+  (defn- shared-mode [no mode group]
+    (if (= 0 (fchown no -1 group))
+      mode
+      (bit-or (bit-and mode 0x1C7) (bit-shift-left (bit-and mode 7) 3))))
+
+  ; writes `content` to `f`, waits until it is on the disk, and closes `f`
+  (defn- write-through [f content mode group]
+    (let [fd @(file &f)
+          no (IO.Raw.fileno fd)
+          res (match (write &f content)
+            (Result.Error e)
+              (Result.Error (if (IO.Raw.ferror fd) (System.error-text) e))
+            (Result.Success _)
+              (if (and (= 0 (IO.Raw.fflush fd))
+                       (= 0 (fchmod no (shared-mode no mode group)))
+                       (= 0 (fsync no)))
+                (Result.Success ())
+                (Result.Error (System.error-text))))
+          closed (close-checked f)]
+      (if (Result.error? &res) res closed)))
+
+  ; puts a new file with `content` in the place of `target`
+  (defn- swap-in [target content mode group]
+    (match (temp &(String.append target "."))
+      (Result.Error e) (Result.Error e)
+      (Result.Success f)
+        (let-do [new @(name &f)
+                 written (write-through f content mode group)
+                 res (if (Result.success? &written) (rename &new target) written)]
+          (when (Result.error? &res) (IO.Raw.unlink! &new))
+          res)))
+
+  (doc replace
+    "makes `content` the content of the file `path`, and creates the file if
+there is none. `content` can be anything that [`write`](#write) takes.
+
+If something goes wrong, on a full disk for example, the file stays as it was and
+an error is returned. A file that you may not write to is an error as well, and so
+is anything that isn’t a regular file. Other programs see either the old or the
+new content, never a part of it.
+
+For that, the content goes to a new file in the same directory, which takes the
+old one’s place once it is on the disk:
+
+- The permissions are kept, and the group if you may set it. Otherwise the group of
+  the new file gets no more access than everybody has. The new file belongs to the
+  current user.
+- A link stays, and the file behind it is replaced. A link that leads nowhere is
+  replaced itself.
+- Other hard links to the file keep the old content.
+- The directory has to be writable as well, and the file’s own name can’t be longer
+  than 248 bytes.
+- A program that is killed in between leaves the new file behind, under the old name
+  with a dot and six random characters added.")
+  (defn replace [path content]
+    (let [real (String.allocate path-max \0)
+          mode (follow-stat path)
+          res (cond
+            (and (= mode -1) (= System.errno System.ENOENT))
+              (swap-in path content (new-mode) -1)
+            (= mode -1) (Result.Error (System.error-text))
+            (not (is-regular mode)) (Result.Error @"it is not a regular file")
+            (or (/= 0 (access (cstr path) w-ok))
+                (null? (realpath (cstr path) (cstr &real))))
+              (Result.Error (System.error-text))
+            (swap-in &real content (bit-and mode 0x1FF) (follow-group path)))]
+      (Result.map-error res
+                        &(fn [e]
+                          (fmt
+                            "The file “%s” could not be replaced: %s"
+                            path
+                            &e))))))
 
 (load "src/byte-reader.carp")
 (load "src/string-reader.carp")

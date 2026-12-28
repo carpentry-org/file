@@ -5,5 +5,5 @@
 (Project.config "docs-logo" "")
 (Project.config "docs-styling" "style.css")
 (Project.config "docs-generate-index" false)
-(save-docs File)
+(save-docs File Dir)
 (quit)

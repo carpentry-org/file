@@ -33,6 +33,16 @@ int File_follow_stat(char** f) {
   return st.st_mode;
 }
 
+int File_follow_group(char** f) {
+  struct stat st;
+
+  if (stat(*f, &st) == -1) {
+    return -1;
+  }
+
+  return st.st_gid;
+}
+
 uint64_t File_dir_dev(DIR* d) {
   struct stat st;
 

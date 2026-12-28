@@ -205,6 +205,126 @@
     (File.close f)
     [(error? &gone) (error? &again)]))
 
+(register set-umask (Fn [Int] Int) "umask")
+(register EBADF Int "EBADF")
+
+(defn- holds? [cmd] (= 0 (System.system cmd)))
+
+(defn- mode? [path mode]
+  (holds? &(fmt "test -n \"$(find %s -prune -perm %s)\"" path mode)))
+
+(defn- text-of [path]
+  (match (File.open-with path "r")
+    (Result.Error e) e
+    (Result.Success f)
+      (let-do [res (the (Result String String) (File.read-all &f))]
+        (File.close f)
+        (Result.from-success res @"unreadable"))))
+
+(defn- clean-dir-fixture [] (ignore (System.system "rm -rf dir-fixture")))
+
+(defn- make-dir-fixture []
+  (do
+    (clean-dir-fixture)
+    (ignore
+      (System.system
+        "mkdir -p dir-fixture/real && touch dir-fixture/file && ln -s real dir-fixture/link"))))
+
+(defn- dir-error [path what code]
+  (the (Result () String)
+       (Result.Error
+         (fmt
+           "The directory “%s” could not be %s: %s"
+           path
+           what
+           &(System.strerror code)))))
+
+; a directory in the root that not even root can create
+(defn- name-too-long [] (String.append "/" &(String.allocate 300 \a)))
+
+(defn- create-with-umask [mask path]
+  (let-do [old (set-umask mask)]
+    (ignore (Dir.create path))
+    (ignore (set-umask old))))
+
+(defn- clean-temp-fixture [] (ignore (System.system "rm -f temp-fixture-*")))
+
+(defn- make-two-temps []
+  (let-do [a (unsafe-from-success (File.temp "temp-fixture-"))
+           b (unsafe-from-success (File.temp "temp-fixture-"))
+           res [(/= (File.name &a) (File.name &b))
+                (starts-with? (File.name &a) "temp-fixture-")
+                (mode? (File.name &a) "600")]]
+    (File.close a)
+    (File.close b)
+    res))
+
+(defn- write-and-read-temp []
+  (let-do [f (unsafe-from-success (File.temp "temp-fixture-"))]
+    (ignore (File.write &f "hi"))
+    (let-do [res (the (Result String String) (File.read-all &f))]
+      (File.close f)
+      res)))
+
+(defn- clean-replace-fixture []
+  (ignore (System.system "rm -rf replace-fixture")))
+
+(defn- make-replace-fixture []
+  (do
+    (clean-replace-fixture)
+    (ignore
+      (System.system
+        "mkdir replace-fixture && cd replace-fixture && printf old > file && chmod 660 file && ln file hard && ln -s file link && ln -s nowhere dangling && ln -s self self && printf old > setuid && chmod 6755 setuid && mkfifo fifo && printf old > group && chgrp $(id -G | awk '{print $NF}') group && chmod 640 group"))))
+
+(defn- replace-error [path why]
+  (the (Result () String)
+       (Result.Error
+         (fmt "The file “%s” could not be replaced: %s" path why))))
+
+; lets a row decide what happens while the content is written
+(sig write-by (Fn [&File &(Fn [&File] (Result Int String))] (Result Int String)))
+(defn- write-by [f step] (~step f))
+(implements write-to-file write-by)
+
+(defn- give-up [f]
+  (do
+    (ignore (File.write f "ha"))
+    (the (Result Int String) (Result.Error @"gave up"))))
+
+; a read-only descriptor in place of the old one: the buffer can’t be written
+(defn- cut-off [f]
+  (do
+    (ignore (IO.Raw.close-fd (IO.Raw.fileno @(File.file f))))
+    (ignore (IO.Raw.open (File.name f) IO.Raw.O-RDONLY))
+    (File.write f "lost")))
+
+; more than the buffer holds, so the write itself fails
+(defn- cut-off-long [f]
+  (do (ignore (cut-off f)) (File.write f &(String.allocate 10000 \x))))
+
+(defn- cut-off-unnoticed [f]
+  (let-do [res (cut-off f)] (ignore (File.flush f)) res))
+
+(defn- close-early [f]
+  (let-do [res (File.write f "lost")]
+    (ignore (File.flush f))
+    (ignore (IO.Raw.close-fd (IO.Raw.fileno @(File.file f))))
+    res))
+
+(defn- take-the-name [f]
+  (do (ignore (Dir.create "replace-fixture/late")) (File.write f "lost")))
+
+; root may write to a read-only file, so probe one instead of assuming
+(defn- read-only-enforced? []
+  (do
+    (ignore (System.system "chmod 440 replace-fixture/file"))
+    (error? &(File.open-with "replace-fixture/file" "r+"))))
+
+(defn- replace-with-umask [mask path]
+  (let-do [old (set-umask mask)]
+    (ignore (File.replace path "new"))
+    (= mask (set-umask old))))
+
 (defn main []
   (with-test test
     (assert-equal test
@@ -547,6 +667,181 @@
       &(flush-and-close-writable)
       "flush and close-checked succeed on a file that takes the write")
     (do (ignore (System.system "rm -f flush-fixture")) @test)
+    (do (make-dir-fixture) @test)
+    (assert-equal test
+      &[(Result.Success ())
+        (dir-error "dir-fixture/a" "created" System.EEXIST)
+        (dir-error "dir-fixture/none/a" "created" System.ENOENT)]
+      &[(Dir.create "dir-fixture/a")
+        (Dir.create "dir-fixture/a")
+        (Dir.create "dir-fixture/none/a")]
+      "create makes a directory, but not twice and not without a parent")
+    (assert-true test
+      (do
+        (create-with-umask 0 "dir-fixture/open")
+        (mode? "dir-fixture/open" "777"))
+      "create leaves the permissions to the umask")
+    (assert-equal test
+      &[true true true]
+      &[(success? &(Dir.create-all "dir-fixture/x/y//z/"))
+        (Dir.exists? "dir-fixture/x/y/z")
+        (success? &(Dir.create-all "dir-fixture/x/y/z"))]
+      "create-all makes missing parents and accepts a directory that is there")
+    (assert-equal test
+      &(dir-error "dir-fixture/file" "created" System.EEXIST)
+      &(Dir.create-all "dir-fixture/file/a/b")
+      "create-all names the parent that can’t be created")
+    (assert-equal test
+      &(dir-error &(name-too-long) "created" System.ENAMETOOLONG)
+      &(Dir.create-all &(name-too-long))
+      "create-all tries to create a directory in the root")
+    (assert-equal test
+      &[true true false false]
+      &[(Dir.exists? "dir-fixture/x/y/z")
+        (Dir.exists? "dir-fixture/link")
+        (Dir.exists? "dir-fixture/file")
+        (Dir.exists? "dir-fixture/none")]
+      "exists? is true for a directory and a link to one, and for nothing else")
+    (assert-equal test
+      &[true true false false]
+      &[(error? &(Dir.remove "dir-fixture/file"))
+        (error? &(Dir.remove "dir-fixture/x"))
+        (error? &(Dir.remove "dir-fixture/x/y/z"))
+        (Dir.exists? "dir-fixture/x/y/z")]
+      "remove takes an empty directory, but neither a full one nor a file")
+    (assert-equal test
+      &(dir-error "dir-fixture/none" "removed" System.ENOENT)
+      &(Dir.remove "dir-fixture/none")
+      "a failed remove names the directory")
+    (do (clean-dir-fixture) @test)
+    (assert-equal test
+      &[true true true]
+      &(make-two-temps)
+      "temp makes a new file each time, for the current user only")
+    (assert-equal test
+      &(Result.Success @"hi")
+      &(write-and-read-temp)
+      "a temporary file can be written and read")
+    (assert-equal test
+      &(fmt
+        "The temporary file “temp-fixture/XXXXXX” could not be created: %s"
+        &(System.strerror System.ENOENT))
+      &(from-error (File.temp "temp-fixture/") @"")
+      "temp names the file it can’t create")
+    (do (clean-temp-fixture) @test)
+    (do (make-replace-fixture) @test)
+    (assert-equal test
+      &[@"new" @"new" @"old"]
+      &(do
+        (ignore (File.replace "replace-fixture/link" "new"))
+        [(text-of "replace-fixture/link")
+         (text-of "replace-fixture/file")
+         (text-of "replace-fixture/hard")])
+      "replace reaches the file behind a link, but not its other names")
+    (assert-equal test
+      &[true true]
+      &[(holds? "test -L replace-fixture/link")
+        (mode? "replace-fixture/file" "660")]
+      "replace keeps the link and the permissions")
+    (assert-true test
+      (do
+        (ignore (File.replace "replace-fixture/group" "new"))
+        (holds?
+          "test -n \"$(find replace-fixture/group -perm 640 -group $(id -G | awk '{print $NF}'))\""))
+      "replace keeps the group")
+    (assert-true test
+      (do
+        (ignore (File.replace "replace-fixture/setuid" "new"))
+        (mode? "replace-fixture/setuid" "755"))
+      "replace drops setuid and setgid, as any write does")
+    (assert-equal test
+      &[true true true]
+      &[(replace-with-umask 0x17 "replace-fixture/fresh")
+        (mode? "replace-fixture/fresh" "640")
+        (= "new" &(text-of "replace-fixture/fresh"))]
+      "replace creates a missing file and respects the umask")
+    (assert-equal test
+      &[@"\x01\x02" @""]
+      &(do
+        (ignore (File.replace "replace-fixture/fresh" &[1b 2b]))
+        (let-do [bytes (text-of "replace-fixture/fresh")]
+          (ignore (File.replace "replace-fixture/fresh" ""))
+          [bytes (text-of "replace-fixture/fresh")]))
+      "replace takes bytes, and nothing at all")
+    (assert-equal test
+      &[(replace-error "replace-fixture/file" "gave up")
+        (replace-error "replace-fixture/file" &(System.strerror EBADF))
+        (replace-error "replace-fixture/file" &(System.strerror EBADF))
+        (replace-error "replace-fixture/file" &(System.strerror EBADF))]
+      &[(File.replace "replace-fixture/file" &give-up)
+        (File.replace "replace-fixture/file" &cut-off)
+        (File.replace "replace-fixture/file" &cut-off-long)
+        (File.replace "replace-fixture/file" &close-early)]
+      "replace reports content that can’t be written")
+    (assert-equal test
+      &[true true]
+      &[(error? &(File.replace "replace-fixture/file" &cut-off-unnoticed))
+        (error? &(File.replace "replace-fixture/late" &take-the-name))]
+      "replace reports a write that failed unnoticed, and a failed rename")
+    (assert-equal test
+      &[(replace-error "replace-fixture" "it is not a regular file")
+        (replace-error "replace-fixture/fifo" "it is not a regular file")
+        (replace-error "replace-fixture/self" &(System.strerror System.ELOOP))
+        (replace-error "replace-fixture/none/f"
+                       &(fmt
+                         "The temporary file “replace-fixture/none/f.XXXXXX” could not be created: %s"
+                         &(System.strerror System.ENOENT)))]
+      &[(File.replace "replace-fixture" "new")
+        (File.replace "replace-fixture/fifo" "new")
+        (File.replace "replace-fixture/self" "new")
+        (File.replace "replace-fixture/none/f" "new")]
+      "replace refuses a directory, a pipe, a link that loops and a missing directory")
+    (assert-equal test
+      &(replace-error "replace-fixture/file" &(System.strerror System.EACCES))
+      &(if (read-only-enforced?)
+        (File.replace "replace-fixture/file" "newer")
+        (do
+          (IO.println "\t(skipped, read-only files are not enforced)")
+          (replace-error "replace-fixture/file" &(System.strerror System.EACCES))))
+      "replace refuses a file that the user may not write to")
+    (assert-equal test
+      &(Result.Success
+        (Array.sorted
+          &[@"replace-fixture/fifo"
+            @"replace-fixture/file"
+            @"replace-fixture/fresh"
+            @"replace-fixture/group"
+            @"replace-fixture/hard"
+            @"replace-fixture/setuid"]))
+      &(sorted
+        (File.contents-with "replace-fixture"
+                            &(File.walk-mode true false true false)))
+      "a failed replace leaves nothing behind")
+    (assert-equal test
+      "new"
+      &(text-of "replace-fixture/file")
+      "a failed replace leaves the old content alone")
+    (assert-equal test
+      &[true false]
+      &(do
+        (ignore (File.replace "replace-fixture/dangling" "new"))
+        [(= "new" &(text-of "replace-fixture/dangling"))
+         (holds? "test -L replace-fixture/dangling")])
+      "replace puts a file in the place of a link that leads nowhere")
+    (assert-equal test
+      &[(Result.Success ())
+        (Result.Error
+          (fmt
+            "“replace-fixture/hard” could not be renamed to “replace-fixture/fresh”: %s"
+            &(System.strerror System.ENOENT)))]
+      &[(File.rename "replace-fixture/hard" "replace-fixture/fresh")
+        (File.rename "replace-fixture/hard" "replace-fixture/fresh")]
+      "rename replaces a file, and needs one to rename")
+    (assert-equal test
+      "old"
+      &(text-of "replace-fixture/fresh")
+      "a renamed file keeps its content")
+    (do (clean-replace-fixture) @test)
     (let-do [f (unsafe-from-success (File.open "example"))]
       (ignore (File.remove &f))
       @test)))
