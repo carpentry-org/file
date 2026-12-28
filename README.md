@@ -98,7 +98,8 @@ file until the new content is on the disk:
   (Result.Error e) (IO.println &e))
 ```
 
-The new file has the permissions of the old one, but belongs to the current user.
+The new file has the permissions of the old one and, if you may set it, its group,
+but belongs to the current user.
 
 `File.temp` creates a file with a name that isn’t taken yet, and `File.rename`
 renames a file or a directory.

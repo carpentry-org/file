@@ -172,7 +172,8 @@ file until the new content is on the disk:
   (Result.Error e) (IO.println &e))
 ```
 
-The new file has the permissions of the old one, but belongs to the current user.
+The new file has the permissions of the old one and, if you may set it, its group,
+but belongs to the current user.
 
 `File.temp` creates a file with a name that isn’t taken yet, and `File.rename`
 renames a file or a directory.")
@@ -184,6 +185,9 @@ renames a file or a directory.")
   (private follow-stat)
   (hidden follow-stat)
   (register follow-stat (Fn [(Ref String)] Int) "File_follow_stat")
+  (private follow-group)
+  (hidden follow-group)
+  (register follow-group (Fn [(Ref String)] Int) "File_follow_group")
 
   (private dir-dev)
   (hidden dir-dev)
@@ -567,6 +571,9 @@ stays there until it is removed.")
   (private fchmod)
   (hidden fchmod)
   (register fchmod (Fn [Int Int] Int) "fchmod")
+  (private fchown)
+  (hidden fchown)
+  (register fchown (Fn [Int Int Int] Int) "fchown")
   (private fsync)
   (hidden fsync)
   (register fsync (Fn [Int] Int) "fsync")
@@ -577,15 +584,23 @@ stays there until it is removed.")
       (ignore (umask mask))
       (bit-and 0x1B6 (bit-not mask))))
 
+  ; gives the file to `group` and returns `mode`. If that isn’t allowed, the file’s
+  ; own group gets no more than everybody has
+  (defn- shared-mode [no mode group]
+    (if (= 0 (fchown no -1 group))
+      mode
+      (bit-or (bit-and mode 0x1C7) (bit-shift-left (bit-and mode 7) 3))))
+
   ; writes `content` to `f`, waits until it is on the disk, and closes `f`
-  (defn- write-through [f content mode]
+  (defn- write-through [f content mode group]
     (let [fd @(file &f)
           no (IO.Raw.fileno fd)
           res (match (write &f content)
-            (Result.Error e) (Result.Error e)
+            (Result.Error e)
+              (Result.Error (if (IO.Raw.ferror fd) (System.error-text) e))
             (Result.Success _)
               (if (and (= 0 (IO.Raw.fflush fd))
-                       (= 0 (fchmod no mode))
+                       (= 0 (fchmod no (shared-mode no mode group)))
                        (= 0 (fsync no)))
                 (Result.Success ())
                 (Result.Error (System.error-text))))
@@ -593,12 +608,12 @@ stays there until it is removed.")
       (if (Result.error? &res) res closed)))
 
   ; puts a new file with `content` in the place of `target`
-  (defn- swap-in [target content mode]
+  (defn- swap-in [target content mode group]
     (match (temp &(String.append target "."))
       (Result.Error e) (Result.Error e)
       (Result.Success f)
         (let-do [new @(name &f)
-                 written (write-through f content mode)
+                 written (write-through f content mode group)
                  res (if (Result.success? &written) (rename &new target) written)]
           (when (Result.error? &res) (IO.Raw.unlink! &new))
           res)))
@@ -615,11 +630,14 @@ new content, never a part of it.
 For that, the content goes to a new file in the same directory, which takes the
 old one’s place once it is on the disk:
 
-- Only the permissions are kept. The new file belongs to the current user and maybe
-  to another group, so others can lose their access.
+- The permissions are kept, and the group if you may set it. Otherwise the group of
+  the new file gets no more access than everybody has. The new file belongs to the
+  current user.
 - A link stays, and the file behind it is replaced. A link that leads nowhere is
   replaced itself.
 - Other hard links to the file keep the old content.
+- The directory has to be writable as well, and the file’s own name can’t be longer
+  than 248 bytes.
 - A program that is killed in between leaves the new file behind, under the old name
   with a dot and six random characters added.")
   (defn replace [path content]
@@ -627,13 +645,13 @@ old one’s place once it is on the disk:
           mode (follow-stat path)
           res (cond
             (and (= mode -1) (= System.errno System.ENOENT))
-              (swap-in path content (new-mode))
+              (swap-in path content (new-mode) -1)
             (= mode -1) (Result.Error (System.error-text))
             (not (is-regular mode)) (Result.Error @"it is not a regular file")
             (or (/= 0 (access (cstr path) w-ok))
                 (null? (realpath (cstr path) (cstr &real))))
               (Result.Error (System.error-text))
-            (swap-in &real content (bit-and mode 0x1FF)))]
+            (swap-in &real content (bit-and mode 0x1FF) (follow-group path)))]
       (Result.map-error res
                         &(fn [e]
                           (fmt

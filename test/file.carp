@@ -274,7 +274,7 @@
     (clean-replace-fixture)
     (ignore
       (System.system
-        "mkdir replace-fixture && cd replace-fixture && printf old > file && chmod 660 file && ln file hard && ln -s file link && ln -s nowhere dangling && ln -s self self && printf old > setuid && chmod 6755 setuid"))))
+        "mkdir replace-fixture && cd replace-fixture && printf old > file && chmod 660 file && ln file hard && ln -s file link && ln -s nowhere dangling && ln -s self self && printf old > setuid && chmod 6755 setuid && mkfifo fifo && printf old > group && chgrp $(id -G | awk '{print $NF}') group && chmod 640 group"))))
 
 (defn- replace-error [path why]
   (the (Result () String)
@@ -297,6 +297,10 @@
     (ignore (IO.Raw.close-fd (IO.Raw.fileno @(File.file f))))
     (ignore (IO.Raw.open (File.name f) IO.Raw.O-RDONLY))
     (File.write f "lost")))
+
+; more than the buffer holds, so the write itself fails
+(defn- cut-off-long [f]
+  (do (ignore (cut-off f)) (File.write f &(String.allocate 10000 \x))))
 
 (defn- cut-off-unnoticed [f]
   (let-do [res (cut-off f)] (ignore (File.flush f)) res))
@@ -699,11 +703,12 @@
         (Dir.exists? "dir-fixture/none")]
       "exists? is true for a directory and a link to one, and for nothing else")
     (assert-equal test
-      &[true false false]
-      &[(error? &(Dir.remove "dir-fixture/x"))
+      &[true true false false]
+      &[(error? &(Dir.remove "dir-fixture/file"))
+        (error? &(Dir.remove "dir-fixture/x"))
         (error? &(Dir.remove "dir-fixture/x/y/z"))
         (Dir.exists? "dir-fixture/x/y/z")]
-      "remove takes an empty directory, but not a full one")
+      "remove takes an empty directory, but neither a full one nor a file")
     (assert-equal test
       &(dir-error "dir-fixture/none" "removed" System.ENOENT)
       &(Dir.remove "dir-fixture/none")
@@ -740,6 +745,12 @@
       "replace keeps the link and the permissions")
     (assert-true test
       (do
+        (ignore (File.replace "replace-fixture/group" "new"))
+        (holds?
+          "test -n \"$(find replace-fixture/group -perm 640 -group $(id -G | awk '{print $NF}'))\""))
+      "replace keeps the group")
+    (assert-true test
+      (do
         (ignore (File.replace "replace-fixture/setuid" "new"))
         (mode? "replace-fixture/setuid" "755"))
       "replace drops setuid and setgid, as any write does")
@@ -760,9 +771,11 @@
     (assert-equal test
       &[(replace-error "replace-fixture/file" "gave up")
         (replace-error "replace-fixture/file" &(System.strerror EBADF))
+        (replace-error "replace-fixture/file" &(System.strerror EBADF))
         (replace-error "replace-fixture/file" &(System.strerror EBADF))]
       &[(File.replace "replace-fixture/file" &give-up)
         (File.replace "replace-fixture/file" &cut-off)
+        (File.replace "replace-fixture/file" &cut-off-long)
         (File.replace "replace-fixture/file" &close-early)]
       "replace reports content that can’t be written")
     (assert-equal test
@@ -772,15 +785,17 @@
       "replace reports a write that failed unnoticed, and a failed rename")
     (assert-equal test
       &[(replace-error "replace-fixture" "it is not a regular file")
+        (replace-error "replace-fixture/fifo" "it is not a regular file")
         (replace-error "replace-fixture/self" &(System.strerror System.ELOOP))
         (replace-error "replace-fixture/none/f"
                        &(fmt
                          "The temporary file “replace-fixture/none/f.XXXXXX” could not be created: %s"
                          &(System.strerror System.ENOENT)))]
       &[(File.replace "replace-fixture" "new")
+        (File.replace "replace-fixture/fifo" "new")
         (File.replace "replace-fixture/self" "new")
         (File.replace "replace-fixture/none/f" "new")]
-      "replace refuses a directory, a link that loops and a missing directory")
+      "replace refuses a directory, a pipe, a link that loops and a missing directory")
     (assert-equal test
       &(replace-error "replace-fixture/file" &(System.strerror System.EACCES))
       &(if (read-only-enforced?)
@@ -792,8 +807,10 @@
     (assert-equal test
       &(Result.Success
         (Array.sorted
-          &[@"replace-fixture/file"
+          &[@"replace-fixture/fifo"
+            @"replace-fixture/file"
             @"replace-fixture/fresh"
+            @"replace-fixture/group"
             @"replace-fixture/hard"
             @"replace-fixture/setuid"]))
       &(sorted
